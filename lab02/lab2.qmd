@@ -1,0 +1,213 @@
+---
+title: "Lab 2: Multiplexed 7-Segment Display and Keypad Scanning"
+author: "Cheyenne Trujillo"
+date: "2026-11-04"
+
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+---
+
+# Introduction
+
+In this lab, I used one seven segment decoder to drive both digits of a dual seven segment display by time multiplexing between them. Each digit's common anode is turned on and off with a transistor, so only one digit is on at a time but it switches fast enough that you can't tell. The right digit shows a 4-bit number from a DIP switch I put on the breadboard and the left digit shows a 2-bit number from pushbuttons SW0 and SW1 on the dev board. I also scanned a 4x4 keypad and hooked columns 1-3 up to LEDs, so when you hold down a key in one of those columns the LED blinks when the scanner gets to that row.
+
+# Design and Testing Methodology
+
+## Overall Design
+
+I organized the design into a top level module, a counter, a scanner and the seven segment decoder from lab 1.
+
+- [`lab02_ct.sv`](#lab02_ct-sv): top level module, connects everything and does the multiplexing and LED logic
+- [`counter.sv`](#counter-sv): lab 1 counter, only edit is that count is an output now
+- [`scanner.sv`](#scanner-sv): keypad scanner, uses a counter to pick which row is on
+- [`seven_segment.sv`](#seven_segment-sv): lab 1 decoder, didn't change it
+
+## Time Multiplexing
+
+The oscillator is 24 MHz, and I wanted each digit on for 1 ms. N = 24×10⁶ × 0.001 = 24,000 cycles. So mux_counter toggles digit_sel every 24,000 cycles. digit_sel picks what goes into the decoder (breadboard DIP switch or the pushbuttons) and which digit gets turned on with digits[1:0] ([1] = left, [0] = right, 0 = on). Each digit is on 1 ms out of every 2 ms, so the refresh rate is 500 Hz and it doesn't flicker.
+
+The DIP switch and the pushbuttons both connect the pin to ground when they're ON/pressed, so I invert them in the top level. The pushbuttons are only 2 bits, so the top two bits of the left digit are always 0 and it shows 0-3.
+
+## Keypad Scanning
+
+The scanner uses a counter to rotate which row is on: 1000, 0100, 0010, 0001. Each row is on for 0.25 s, so N = 24×10⁶ × 0.25 = 6,000,000 cycles per row, and each row bit toggles at 2 Hz. Each row goes to a TP2104 PMOS that pulls the keypad row up to 3.3 V when that row is on. If you press a key in the row that's on, it pulls its column high, and the top level just copies columns 1-3 to LEDs D6-D8.
+
+## Testing Methodology
+
+I simulated the counter, the scanner and the top level in QuestaSim, each with a self-checking testbench that counts errors, and all three passed with 0 errors.
+
+- **counter_tb:** I re-ran this since I changed the counter to output count. It checks that it counts, wraps, holds while enable is low and resets.
+
+<details>
+<summary>counter_tb waveform</summary>
+![counter_tb: counts, wraps, holds while enable is low, resets; 0 errors](counter_tb.png){width=100%}
+</details>
+
+- **scanner_tb:** checks all four row transitions (1000 → 0100 → 0010 → 0001), that the row holds while enable is low, and that reset goes back to 1000.
+
+<details>
+<summary>scanner_tb waveform</summary>
+![scanner_tb: rows rotate 1000 → 0100 → 0010 → 0001, hold while enable is low, reset to 1000; 0 errors](scanner_tb.png){width=100%}
+</details>
+
+- **lab02_ct_tb:** checks that only one digit is on at a time, that each digit shows the right segments for every DIP switch value and button combination, that every keypad row gets driven, and that the LEDs follow the columns.
+
+<details>
+<summary>lab02_ct_tb waveform</summary>
+![lab02_ct_tb: digits alternate, each shows its input, LEDs follow the columns; 0 errors](lab02_ct_tb.png){width=100%}
+</details>
+
+
+# Technical Documentation
+
+## Verilog Source Code
+
+<details id="lab02_ct-sv">
+<summary>lab02_ct.sv: top level</summary>
+```{.systemverilog}
+{{< include src/lab02_ct.sv >}}
+```
+</details>
+
+<details id="counter-sv">
+<summary>counter.sv: lab 1 counter with a count output</summary>
+```{.systemverilog}
+{{< include src/counter.sv >}}
+```
+</details>
+
+<details id="scanner-sv">
+<summary>scanner.sv: keypad row scanner</summary>
+```{.systemverilog}
+{{< include src/scanner.sv >}}
+```
+</details>
+
+<details id="seven_segment-sv">
+<summary>seven_segment.sv: lab 1 decoder (unchanged)</summary>
+```{.systemverilog}
+{{< include src/seven_segment.sv >}}
+```
+</details>
+
+## Pin Assignments
+
+<details>
+<summary>pins.pdc</summary>
+```{.tcl}
+{{< include pins.pdc >}}
+```
+</details>
+
+## Block Diagram
+
+![Block diagram of the lab 2 design](Lab2-18.jpg){width=100%}
+
+## Hardware Schematic
+
+![Schematic of the off-board circuit](Lab2-16.jpg){width=100%}
+
+Pushbuttons SW0 (P34) and SW1 (P43), LEDs D6-D8 and SW7 are on the dev board so I didn't draw them.
+
+## Current Calculations
+
+FPGA max current per pin: 8 mA (iCE40UP5K datasheet, Table 4.13).
+
+Segment pins (HDSP-521A datasheet)
+Supply V_CC = 3.3 V.
+Datasheet forward voltage: V_F = 2.0 V typ at 20 mA. From Figure 2 it's around 1.8 V at ~6 mA, so for worst case (most current) I used V_F = 1.7 V.
+PNP drop: V_EC(sat) = 0.2 V.
+
+I = (3.3 V − 0.2 V − 1.7 V) / 220 Ω ≈ 6.4 mA
+
+Under 8 mA and way under the display's 20 mA max per segment!
+
+Digit enable pins (2N3906 base through 330 Ω)
+I = (3.3 V − 0.7 V) / 330 Ω ≈ 7.9 mA
+
+Keypad row pins
+These go to the TP2104 gates which basically don't draw current. The dev board LEDs on PA6, PA9 and PA10 add (3.3 V − 2.0 V) / 1 kΩ ≈ 1.3 mA.
+
+LED pins (D6-D8, 1 kΩ on the board)
+I ≤ 3.3 V / 1 kΩ = 3.3 mA
+
+Input pins only have the internal pull-up current, which is ≤ 128 µA.
+
+All under 8 mA!
+
+# Requirements
+
+This design meets all Proficiency specifications. Some things I did differently from the lab handout:
+
+- Used 2N3906 PNPs instead of TP2104 PMOS to switch the digits, and used TP2104 PMOS with pull-down resistors for the keypad rows instead of TN2106 NMOS
+- The right digit's 4-bit number comes from a DIP switch on the breadboard instead of SW6 on the dev board, because my SW6's switch 4 was very finnicky. The left digit comes from pushbuttons SW0 and SW1 instead
+- Keypad column 4 (A-D) doesn't have an LED because I ran out of FPGA pins on the breadboard adapter and called it a day
+
+# Conclusion
+
+Met all proficiency specifications. Spent ~21 hours on this lab.
+
+# AI Prototype and Reflection
+
+I prompted ChatGPT both with and without context:
+
+> Write SystemVerilog HDL to time multiplex a single seven segment decoder (that decodes from four bits to a common anode seven segment display) to decode two sets of input bits and drive two sets of seven output bits.
+
+**First try:** It doesn't actually multiplex. `select` is just set to 0 inside an `always_comb`, so it never changes. That means only `input1` ever gets shown and `seg2` stays blank forever. There's no clock either, so nothing could switch over time anyway. The AI caught this eventually but this was the initial response.
+
+<details>
+<summary>First try: select is stuck at 0</summary>
+
+```systemverilog
+// Alternate between the two inputs
+always_comb begin
+    select = 1'b0;
+
+    if (select == 1'b0)
+        decoder_input = input1;
+    else
+        decoder_input = input2;
+end
+```
+
+</details>
+
+**Second try:** It adds a clock and a flip-flop that flips `select`, so now it actually switches. The layout makes sense (mux into one decoder, then route the output), and the decoder table looks right for common anode. Still some problems though:
+
+<details>
+<summary>Second try: select toggles every clock, outputs on separate buses</summary>
+
+```systemverilog
+// Toggle display selection on every clock cycle
+always_ff @(posedge clk) begin
+    select <= ~select;          // no reset, no clock divider
+end
+
+// Select which input goes to the decoder
+always_comb begin
+    decoder_input = select ? input2 : input1;
+end
+
+// Send decoder output to the selected display
+always_comb begin
+    seg1 = 7'b1111111;
+    seg2 = 7'b1111111;
+
+    if (select == 1'b0)
+        seg1 = decoder_output;
+    else
+        seg2 = decoder_output;
+end
+```
+
+</details>
+
+- `select` never gets reset, so in simulation it starts as X and stays X forever (flipping X just gives X)
+- It switches every clock cycle, which is way too fast for a display. The AI even says to use a clock divider but then doesn't add one
+- It uses two separate 7-bit outputs and just blanks each one half the time. That's not how real multiplexing works. Normally both digits share the same segment pins and you pick which digit is on with the anode enables (through transistors), which is the whole point because it saves pins. With the AI's version you use the same number of pins and the displays are just dimmer. To be fair, my prompt literally said "two sets of seven output bits"
+
+
+Overall the structure was fine, but it needs more to actually be able to pu tit on the board. Next time I'd give more details on the board and oscillator and that both digits share the same segment pins.

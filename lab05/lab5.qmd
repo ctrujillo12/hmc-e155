@@ -1,0 +1,257 @@
+---
+title: "E155 Lab 5: Interrupts"
+author: "Cheyenne Trujillo"
+date: "2026-11-04"
+
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+---
+
+# Introduction
+
+In this lab I used the STM32L432KC to measure the speed and direction of a 25GA-370 DC motor using its quadrature encoder. The MCU gets an interrupt on every edge of encoder channels A and B and once a second prints the speed in rev/s and the direction (CW or CCW) to the SEGGER debug terminal.
+
+# Design and Testing Methodology
+
+## Overall Design
+
+- [`main.c`](#main-c) / [`main.h`](#main-h): setup, then every 1 s calculates and prints the speed
+- [`encoder.c`](#encoder-c) / [`encoder.h`](#encoder-h): pin, EXTI and timer setup, and the interrupt handler
+- `lib/`: course GPIO, RCC and FLASH drivers (80 MHz clock)
+
+The interrupt handler only updates `position` (signed step count) and `edgeTime` (TIM2 time of the last edge). main does all the math and printing. The shared variables are `volatile` since the interrupt can change them at any time.
+
+## Interrupts
+
+PA6 (A) and PA8 (B) are mapped to EXTI6 and EXTI8 through `SYSCFG->EXTICR`, set to trigger on both rising and falling edges, and enabled in the NVIC through `EXTI9_5_IRQn`. The handler clears the pending bits in `EXTI->PR1`, grabs the time from TIM2, reads A and B in one read of `GPIOA->IDR`, and adds the step to `position`.
+
+## Direction
+
+A and B are 90° out of phase, so going CW the state goes AB = 00 → 10 → 11 → 01 → 00 and CCW is the reverse. Each interrupt compares the old and new AB with a lookup table:
+
+| old ↓ / new → | 00 | 01 | 10 | 11 |
+|---|---|---|---|---|
+| **00** | 0 | -1 | +1 | 0 |
+| **01** | +1 | 0 | 0 | -1 |
+| **10** | -1 | 0 | 0 | +1 |
+| **11** | 0 | +1 | -1 | 0 |
+
++1 is a CW step and -1 is CCW, so the direction is just the sign of the change in `position`.
+
+## Speed
+
+TIM2 runs at 1 MHz (PSC = 79), so each count is 1 µs. Once a second main copies `position` and `edgeTime` with interrupts briefly off, then:
+
+speed (rev/s) = Δposition / (Δt × 1632)
+
+where Δt is the time between the last edge last update and the last edge this update. If there are no edges for 3 s it prints `0 (stopped)`.
+
+## Testing
+
+I compared the printed speed to the encoder frequency on the scope at a few supply voltages. The scope shows pulses per second on one channel, so the true speed is f / 408.
+
+# Technical Documentation
+
+## Code
+
+<details id="main-c">
+<summary>main.c</summary>
+
+```c
+{{< include src/main.c >}}
+```
+
+</details>
+
+<details id="main-h">
+<summary>main.h</summary>
+
+```c
+{{< include src/main.h >}}
+```
+
+</details>
+
+<details id="encoder-c">
+<summary>encoder.c</summary>
+
+```c
+{{< include src/encoder.c >}}
+```
+
+</details>
+
+<details id="encoder-h">
+<summary>encoder.h</summary>
+
+```c
+{{< include src/encoder.h >}}
+```
+
+</details>
+
+## Pin Assignments
+
+| Signal | MCU pin | Notes |
+|---|---|---|
+| Encoder A | PA6 | 5 V tolerant, EXTI6 |
+| Encoder B | PA8 | 5 V tolerant, EXTI8 |
+| Encoder VCC | 5 V | |
+| Encoder GND | GND | |
+| Motor M+ / M- | 0-12 V bench supply | not connected to the MCU |
+
+The encoder outputs 5 V, so A and B go to 5 V tolerant pins (STM32L432KC datasheet Table 14) with the internal pull-up/pull-down turned off.
+
+## Hardware Schematic
+
+![Schematic of the motor and encoder wiring to the STM32L432KC](schematic.jpeg){width=100%}
+
+The MCU is on the E155 dev board, so I only drew what I added. See the [E155 Development Board Schematic](https://hmc-e155.github.io/assets/doc/E155%20FA22%20Development%20Board%20Schematic.pdf) for the rest.
+
+## Calculations
+
+**Edges per rev:** 12 pulses/channel/motor rev × 34:1 gearbox = 408 pulses per output rev per channel. Counting both edges of both channels: 4 × 408 = **1632 edges/rev**.
+
+**Example speed:** 3,400 edges over 1.0005 s → 3,400 / (1.0005 × 1632) = 2.0823 rev/s.
+
+**Update rate:** main prints every 1,000,000 TIM2 counts = 1 s → **1 Hz**.
+
+**Resolution:**
+
+- Position: 1/1632 rev = 0.22°
+- Timer: 1 µs
+- Printed speed: 0.0001 rev/s
+
+# Results
+
+## Speed Accuracy
+
+| Scope capture | Scope freq (Hz) | True speed (rev/s) | Printed speed (rev/s) | Error |
+|---|---|---|---|---|
+| scope_70 | 271.1 | 0.6646 | 0.6636 | -0.14% |
+| scope_69 | 556.4 | 1.3637 | 1.3723 | +0.63% |
+| scope_71 | 845.5 | 2.0724 | 2.0860 | +0.65% |
+| scope_72 | 1134.6 | 2.7808 | 2.8030 | +0.80% |
+
+True speed = scope freq / 408. All readings are within 1% of the true speed.
+
+<details>
+<summary>Scope captures</summary>
+
+![scope_70: ~0.66 rev/s](scope_70.png){width=100%}
+
+![scope_69: ~1.36 rev/s](scope_69.png){width=100%}
+
+![scope_71: ~2.07 rev/s](scope_71.png){width=100%}
+
+![scope_72: ~2.78 rev/s](scope_72.png){width=100%}
+
+</details>
+
+## Stopped Motor
+
+It prints `0 (stopped)` when the motor isn't spinning (see logs below).
+
+<details>
+<summary>Run 1: speeding up</summary>
+
+```
+Lab 5 encoder: 1632 edges per output rev (gear 34:1)
+speed: +0.0000 rev/s  (stopped)
+speed: +0.0000 rev/s  (stopped)
+speed: +0.0000 rev/s  (stopped)
+speed: +0.0000 rev/s  (stopped)
+speed: +0.0000 rev/s  (stopped)
+speed: +0.4169 rev/s  (CW)
+speed: +0.6638 rev/s  (CW)
+speed: +0.6634 rev/s  (CW)
+speed: +0.6639 rev/s  (CW)
+speed: +0.6633 rev/s  (CW)
+speed: +0.6637 rev/s  (CW)
+speed: +1.2140 rev/s  (CW)
+speed: +1.3713 rev/s  (CW)
+speed: +1.3731 rev/s  (CW)
+speed: +1.3721 rev/s  (CW)
+speed: +1.3727 rev/s  (CW)
+speed: +1.5630 rev/s  (CW)
+speed: +2.0849 rev/s  (CW)
+speed: +2.0856 rev/s  (CW)
+speed: +2.0857 rev/s  (CW)
+speed: +2.0860 rev/s  (CW)
+speed: +2.0878 rev/s  (CW)
+speed: +2.2530 rev/s  (CW)
+speed: +2.8028 rev/s  (CW)
+speed: +2.8025 rev/s  (CW)
+speed: +2.8013 rev/s  (CW)
+speed: +2.8031 rev/s  (CW)
+speed: +2.8034 rev/s  (CW)
+speed: +2.8046 rev/s  (CW)
+speed: +1.8775 rev/s  (CW)
+speed: +1.8775 rev/s  (CW)
+speed: +1.8775 rev/s  (CW)
+speed: +0.0000 rev/s  (stopped)
+speed: +0.0000 rev/s  (stopped)
+```
+
+</details>
+
+<details>
+<summary>Run 2: slowing down from 1 V to 0.25 V</summary>
+
+```
+Lab 5 encoder: 1632 edges per output rev (gear 34:1)
+speed: +0.0000 rev/s  (stopped)
+speed: +0.0000 rev/s  (stopped)
+speed: +0.0000 rev/s  (stopped)
+speed: +0.0000 rev/s  (stopped)
+speed: +0.1634 rev/s  (CW)
+speed: +0.1971 rev/s  (CW)
+speed: +0.1965 rev/s  (CW)
+speed: +0.1960 rev/s  (CW)
+speed: +0.1958 rev/s  (CW)
+speed: +0.1956 rev/s  (CW)
+speed: +0.1175 rev/s  (CW)
+speed: +0.0755 rev/s  (CW)
+speed: +0.0760 rev/s  (CW)
+speed: +0.0758 rev/s  (CW)
+speed: +0.0754 rev/s  (CW)
+speed: +0.0760 rev/s  (CW)
+speed: +0.0760 rev/s  (CW)
+speed: +0.0759 rev/s  (CW)
+speed: +0.0472 rev/s  (CW)
+speed: +0.0472 rev/s  (CW)
+speed: +0.0472 rev/s  (CW)
+speed: +0.0000 rev/s  (stopped)
+speed: +0.0000 rev/s  (stopped)
+speed: +0.0000 rev/s  (stopped)
+speed: +0.0000 rev/s  (stopped)
+speed: +0.0000 rev/s  (stopped)
+speed: +0.0000 rev/s  (stopped)
+speed: +0.0000 rev/s  (stopped)
+speed: +0.0000 rev/s  (stopped)
+speed: +0.0000 rev/s  (stopped)
+speed: +0.0000 rev/s  (stopped)
+```
+
+</details>
+
+## Direction
+
+For CCW I swapped the motor leads, which makes `position` count down and prints a negative speed with (CCW).
+
+# Requirements
+
+This design meets all proficiency specifications. CCW isn't in the logs and will be shown at checkoff. I did not do the excellence documentation (flowchart, polling comparison).
+
+Hours spent: ~9
+
+# AI Prototype and Reflection
+
+I prompted Claude:
+
+> Write me interrupt handlers to interface with a quadrature encoder. I'm using the STM32L432KC, what pins should I connect the encoder to in order to allow it to easily trigger the interrupts?
+
+It picked PA0/PA1 and wrote an x4 lookup-table decoder, basically the same idea as mine, but it used the STM32 HAL library, which isn't in my project, so I didn't use it. It also said to power the encoder from 3.3 V, but mine needs 5 V. Next time I'd tell it to use registers directly or my own drivers.
